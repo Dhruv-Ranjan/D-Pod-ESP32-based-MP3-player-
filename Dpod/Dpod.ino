@@ -1,3 +1,8 @@
+// I went back to the original wired earphones version because for some reason my bluetooth earphones dont wanna connect to the ESP32
+// I also realised that i am going to need an amplifier board to make this work with a wired earphone
+// My current PCM5102 module gives a low line output thzt would need to be pushed through an amplifier to work with wired earphones
+// I have researched a little off lapse and found the TDA1308 which seems to be perfect for my current use case
+// Using SH110X library in place of SSD1306 now since it is compatible with the SH1106 module
 #include <Arduino.h>
 #include <math.h>
 #include <Wire.h>
@@ -5,10 +10,9 @@
 #include <SD.h>
 #include <Preferences.h>
 #include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_SH110X.h>
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
-#include "AudioTools/Communication/A2DPStream.h"
 #include "BluetoothA2DPSink.h"
 
 constexpr int I2S_BCK = 26, I2S_LRCK = 25, I2S_DATA = 27;
@@ -25,7 +29,7 @@ constexpr int ENC_TRANSITIONS = 4; // Try 2 if two clicks are needed for one ste
 constexpr int MAX_TRACKS = 100;
 constexpr uint32_t HOLD_MS = 650;
 constexpr uint32_t CLICK_GAP_MS = 300;
-constexpr uint32_t UI_FRAME_MS = 40; // Up to 25 fps; only changed OLED ranges are sent.
+constexpr uint32_t UI_FRAME_MS = 50; // Up to 25 fps; only changed OLED ranges are sent. Sped it up from 40 just for slightly faster animations
 constexpr uint32_t TRANSITION_MS = 200;
 constexpr uint32_t VOLUME_POPUP_MS = 1300;
 constexpr uint32_t VOLUME_TWEEN_MS = 140;
@@ -33,32 +37,18 @@ constexpr uint32_t VOLUME_SLIDE_MS = 180;
 constexpr uint32_t VOLUME_SHAKE_MS = 280;
 constexpr char BT_NAME[] = "ESP32_Music_Player";
 
-// MODE_BT receives phone audio; MODE_SD_BT sends SD audio to I2S and JBL earbuds.
-enum PlayerMode : uint8_t { 
-  MODE_SD = 0, 
-  MODE_BT = 1,
-  MODE_SD_BT = 2 
-};
+enum PlayerMode : uint8_t { MODE_SD = 0, MODE_BT = 1 };
 enum Screen : uint8_t { PLAYER, MENU, TRACK_LIST };
 
 PlayerMode mode = MODE_SD;
 Screen screen = PLAYER;
 Preferences settings;
 bool settingsOK = false;
-Adafruit_SSD1306 oled(128, 64, &Wire, -1, 400000UL, 400000UL);
+Adafruit_SH1106G oled(128, 64, &Wire, -1);
 bool oledOK = false, sdOK = false, audioOK = false;
-bool earbudsSourceStarted = false;
 I2SStream audioOutput;
-
-MultiOutput sdOutput;
-VolumeStream sdVolume(sdOutput);
-
+VolumeStream sdVolume(audioOutput);
 BluetoothA2DPSink bluetooth(audioOutput);
-A2DPStream bluetoothSource;
-
-// This must exactly match the Bluetooth name advertised by your earbuds.
-constexpr char JBL_TARGET_NAME[] = "Dhruv's JBL Wave Beam 2";
-
 audio_tools::MP3DecoderHelix *mp3 = nullptr;
 EncodedAudioStream *decoded = nullptr;
 StreamCopy copier(128); // Return to input/UI handling between small MP3 chunks.
@@ -258,7 +248,7 @@ String songTitle(int index) {
 }
 
 void textAt(int x, int y, const String &text, uint8_t size = 1,
-            uint16_t color = SSD1306_WHITE) {
+            uint16_t color = SH110X_WHITE) {
   oled.setTextSize(size);
   oled.setTextColor(color);
   oled.setCursor(x, y);
@@ -270,7 +260,7 @@ void rightText(int right, int y, const String &text) {
 }
 
 void marquee(const String &text, int x, int y, int width, uint8_t size,
-              int slot, uint16_t color = SSD1306_WHITE) {
+              int slot, uint16_t color = SH110X_WHITE) {
   if (marqueeText[slot] != text) {
     marqueeText[slot] = text;
     marqueeStarted[slot] = millis();
@@ -294,51 +284,24 @@ void marquee(const String &text, int x, int y, int width, uint8_t size,
     oled.write(text[i]);
   }
   // Mask partial glyphs at the viewport edges; list markers are drawn later.
-  const uint16_t background = color == SSD1306_WHITE ? SSD1306_BLACK : SSD1306_WHITE;
+  const uint16_t background = color == SH110X_WHITE ? SH110X_BLACK : SH110X_WHITE;
   if (x > 0) oled.fillRect(0, y, x, size * 8, background);
   if (x + width < 128) oled.fillRect(x + width, y, 128 - x - width, size * 8, background);
 }
 
-int menuCount() { 
-  return mode == MODE_BT ? 5 : 6; 
-}
+int menuCount() { return mode == MODE_SD ? 5 : 4; }
 
 String menuLabel(int index) {
   if (mode == MODE_SD) {
-    const char *labels[] = {"Browse songs", 
-    "Previous track",
-    "Next track",
-    "Use Phone BT",
-    "SD + BT earbuds",
-    "Back"
-    };
+    const char *labels[] = {"Browse songs", "Previous track", "Next track", "Use Bluetooth", "Back"};
     return labels[index];
   }
-  if (mode == MODE_BT) {
-    const char *labels[] = {
-      "Previous track", 
-      "Next track", 
-      "Use SD card",
-      "SD + BT earbuds", 
-      "Back"
-    };
-    return labels[index];
-  }
-  
-  const char *labels[] = {
-    "Browse songs",
-    "Previous track",
-    "Next track",
-    "Use SD only",
-    "Use phone BT",
-    "Back"
-  };
-
+  const char *labels[] = {"Previous track", "Next track", "Use SD card", "Back"};
   return labels[index];
 }
 
 // Tiny vector icons remain crisp on a monochrome 128x64 display.
-void drawIcon(int kind, int x, int y, uint16_t ink = SSD1306_WHITE) {
+void drawIcon(int kind, int x, int y, uint16_t ink = SH110X_WHITE) {
   if (kind == 0) { // SD card
     oled.drawRoundRect(x, y, 8, 9, 1, ink);
     for (int i = 0; i < 3; ++i) oled.drawFastVLine(x + 2 + i * 2, y + 1, 3, ink);
@@ -374,11 +337,11 @@ void drawIcon(int kind, int x, int y, uint16_t ink = SSD1306_WHITE) {
 }
 
 void drawBattery() {
-  oled.drawRoundRect(108, 1, 18, 9, 1, SSD1306_WHITE);
-  oled.fillRect(126, 3, 2, 5, SSD1306_WHITE);
+  oled.drawRoundRect(108, 1, 18, 9, 1, SH110X_WHITE);
+  oled.fillRect(126, 3, 2, 5, SH110X_WHITE);
   if (batteryPercent < 0) { textAt(114, 2, "?"); return; }
   const int bars = constrain((batteryPercent + 24) / 25, 0, 4);
-  for (int i = 0; i < bars; ++i) oled.fillRect(110 + i * 4, 3, 2, 5, SSD1306_WHITE);
+  for (int i = 0; i < bars; ++i) oled.fillRect(110 + i * 4, 3, 2, 5, SH110X_WHITE);
 }
 
 // Cubic ease-out, driven by millis(): animations never wait or delay audio.
@@ -443,14 +406,14 @@ void drawVolumeArc(int cx, int cy, float level) {
     const int nx = cx + points[i + 1][0], ny = cy + points[i + 1][1];
     const int jx = cx + points[i + 1][2], jy = cy + points[i + 1][3];
     if (i < filled) {
-      oled.fillTriangle(ox, oy, nx, ny, ix, iy, SSD1306_WHITE);
-      oled.fillTriangle(ix, iy, nx, ny, jx, jy, SSD1306_WHITE);
+      oled.fillTriangle(ox, oy, nx, ny, ix, iy, SH110X_WHITE);
+      oled.fillTriangle(ix, iy, nx, ny, jx, jy, SH110X_WHITE);
     }
-    oled.drawLine(ox, oy, nx, ny, SSD1306_WHITE);
-    oled.drawLine(ix, iy, jx, jy, SSD1306_WHITE);
+    oled.drawLine(ox, oy, nx, ny, SH110X_WHITE);
+    oled.drawLine(ix, iy, jx, jy, SH110X_WHITE);
   }
   for (int i : {0, 60}) oled.drawLine(cx + points[i][0], cy + points[i][1],
-                                   cx + points[i][2], cy + points[i][3], SSD1306_WHITE);
+                                   cx + points[i][2], cy + points[i][3], SH110X_WHITE);
 }
 
 void drawVolumePopup() {
@@ -472,9 +435,9 @@ void drawVolumePopup() {
   }
   // Dim the background with a checker pattern; retain the status bar above.
   for (int y = 14; y < 64; ++y)
-    for (int x = (y & 1); x < 128; x += 2) oled.drawPixel(x, y, SSD1306_BLACK);
-  oled.fillRoundRect(8 + dx, 15 + dy, 112, 48, 6, SSD1306_BLACK);
-  oled.drawRoundRect(8 + dx, 15 + dy, 112, 48, 6, SSD1306_WHITE);
+    for (int x = (y & 1); x < 128; x += 2) oled.drawPixel(x, y, SH110X_BLACK);
+  oled.fillRoundRect(8 + dx, 15 + dy, 112, 48, 6, SH110X_BLACK);
+  oled.drawRoundRect(8 + dx, 15 + dy, 112, 48, 6, SH110X_WHITE);
   drawVolumeArc(64 + dx, 51 + dy, animatedVolume(now));
   const String label = volumePercent == 0 ? "MUTE" : volumePercent == 100 ? "MAX" : "VOL";
   textAt(64 + dx - int(label.length()) * 3, 32 + dy, label);
@@ -503,7 +466,7 @@ void drawList(bool songs) {
   drawIcon(songs ? 5 : 7, 1, 0);
   textAt(16, 1, songs ? "LIBRARY" : "MENU");
   rightText(127, 1, count ? String(selected + 1) + "/" + count : "0/0");
-  oled.drawFastHLine(0, 11, 128, SSD1306_WHITE);
+  oled.drawFastHLine(0, 11, 128, SH110X_WHITE);
   if (!count) {
     textAt(2, 26, sdOK ? "No MP3 in SD root" : "SD not ready");
   } else {
@@ -527,94 +490,50 @@ void drawList(bool songs) {
       const String label = songs ? songTitle(index) : menuLabel(index);
       if (index == selected) marquee(label, 17, y + 3, 94, 1, 1);
       else textAt(17, y + 3, label.substring(0, 15));
-      int icon = 5;
-
-      if (!songs) {
-        if (mode == MODE_BT || index != 0) {
-          const int offset = (mode == MODE_BT) ? 0 : 1;
-          const int action = index - offset;
-
-          if (action == 0) {
-            icon = 3;
-          }
-          else if (action == 1) {
-            icon = 4;
-          }
-          else if (action == 2) {
-            icon = (mode == MODE_SD) ? 1 : 0;
-          }
-          else if (action == 3) {
-            icon = 1;
-          }
-          else {
-            icon = 6;
-          }
-        }
-      }
+      const int action = index - (mode == MODE_SD ? 1 : 0);
+      const int icon = songs || action < 0 ? 5 : action == 0 ? 3 : action == 1 ? 4 :
+                       action == 2 ? (mode == MODE_SD ? 1 : 0) : 6;
       drawIcon(icon, 3, y + 2);
-      if (songs && index == currentTrack) oled.fillCircle(115, y + 6, 1, SSD1306_WHITE);
+      if (songs && index == currentTrack) oled.fillCircle(115, y + 6, 1, SH110X_WHITE);
     }
     // Invert the capsule after drawing: labels stay legible as it glides past them.
     const int focusY = fromY + int((toY - fromY) * easeOut(millis() - movedAt, 150));
-    oled.fillRoundRect(0, focusY, 120, 13, 3, SSD1306_INVERSE);
+    oled.fillRoundRect(0, focusY, 120, 13, 3, SH110X_INVERSE);
     const int thumb = max(5, 40 * min(3, count) / count);
     const int thumbY = 14 + (count <= 1 ? 0 : selected * (40 - thumb) / (count - 1));
-    oled.drawFastVLine(125, 14, 40, SSD1306_WHITE);
-    oled.fillRect(124, thumbY, 3, thumb, SSD1306_WHITE);
+    oled.drawFastVLine(125, 14, 40, SH110X_WHITE);
+    oled.fillRect(124, thumbY, 3, thumb, SH110X_WHITE);
   }
   textAt(3, 57, "Click:OK   Hold:Back");
 }
 
 void drawPlayer() {
-  const bool phoneConnected = mode == MODE_BT && bluetooth.is_connected();
-  const bool earbudsConnected = mode == MODE_SD_BT && earbudsSourceStarted &&
-                                bluetoothSource.source().is_connected();
-  const bool sdMode = (mode != MODE_BT);
-  const bool playing = audioOK && (sdMode ? (songFile && !paused) :
-                      (phoneConnected && bluetooth.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED));
-  drawIcon(mode == MODE_BT ? 1 : 0, 1, 0);
-
-  if (mode == MODE_SD) {
-    textAt(14, 2, "SD");
-  }
-  else if (mode == MODE_BT) {
-    textAt(14, 2, "BT");
-  }
-  else {
-      textAt(14, 2, "SD+BT");
-  }
- 
+  const bool connected = mode == MODE_BT && bluetooth.is_connected();
+  const bool playing = audioOK && (mode == MODE_SD ? songFile && !paused :
+                        connected && bluetooth.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED);
+  drawIcon(mode == MODE_SD ? 0 : 1, 1, 0);
+  textAt(14, 2, mode == MODE_SD ? "SD" : "BT");
   if (mode == MODE_BT) {
-    if (phoneConnected) oled.fillCircle(32, 5, 2, SSD1306_WHITE);
-    else oled.drawCircle(32, 5, 2, SSD1306_WHITE);
+    if (connected) oled.fillCircle(32, 5, 2, SH110X_WHITE);
+    else oled.drawCircle(32, 5, 2, SH110X_WHITE);
   }
-  else if (mode == MODE_SD_BT) {
-    if (earbudsConnected) oled.fillCircle(48, 5, 2, SSD1306_WHITE);
-    else oled.drawCircle(48, 5, 2, SSD1306_WHITE);
-  }
-
   drawIcon(2, 57, 0);
   rightText(99, 2, String(volumePercent));
-  if (!volumePercent) oled.drawLine(57, 0, 66, 9, SSD1306_WHITE);
-  if (activeUntil(volumeHighlightUntil)) oled.fillRoundRect(53, 0, 49, 11, 3, SSD1306_INVERSE);
+  if (!volumePercent) oled.drawLine(57, 0, 66, 9, SH110X_WHITE);
+  if (activeUntil(volumeHighlightUntil)) oled.fillRoundRect(53, 0, 49, 11, 3, SH110X_INVERSE);
   drawBattery();
-  oled.drawFastHLine(0, 12, 128, SSD1306_WHITE);
+  oled.drawFastHLine(0, 12, 128, SH110X_WHITE);
   String title, detail;
   if (!audioOK) { title = "Audio error"; detail = "Check Serial Monitor"; }
   else if (mode == MODE_BT) {
-    title = phoneConnected ? (btTitle.length() ? btTitle : "Phone audio") : "Pair phone";
-    detail = phoneConnected ? (btArtist.length() ? btArtist : playing ? "Bluetooth streaming" : "Paused / ready") : BT_NAME;
+    title = connected ? (btTitle.length() ? btTitle : "Phone audio") : "Pair phone";
+    detail = connected ? (btArtist.length() ? btArtist : playing ? "Bluetooth streaming" : "Paused / ready") : BT_NAME;
   } else if (!sdOK || !trackCount) {
     title = sdOK ? "No songs" : "No SD card";
     detail = "FAT32 / MP3 in root";
   } else {
     title = songTitle(currentTrack);
-    if (mode == MODE_SD_BT) {
-      detail = earbudsConnected ? "JBL earbuds connected" : "Waiting for JBL earbuds";
-    }
-    else {
-      detail = String(paused ? "PAUSED  " : "TRACK   ") + (currentTrack + 1) + " / " + trackCount;
-    }
+    detail = String(paused ? "PAUSED  " : "TRACK   ") + (currentTrack + 1) + " / " + trackCount;
   }
   marquee(title, 2, 19, 124, 2, 0);
   textAt(2, 37, detail.substring(0, 21));
@@ -624,49 +543,24 @@ void drawPlayer() {
   if (feedback && transportAction) {
     const int x = transportAction < 0 ? 20 : 87;
     const int width = 21 + int(4 * (1.0f - easeOut(350 - (transportUntil - millis()), 350)));
-    oled.drawRoundRect(x, 46, width, 15, 4, SSD1306_WHITE);
+    oled.drawRoundRect(x, 46, width, 15, 4, SH110X_WHITE);
   }
-  oled.fillCircle(64, 53, buttonDown ? 8 : 9, SSD1306_WHITE);
+  oled.fillCircle(64, 53, buttonDown ? 8 : 9, SH110X_WHITE);
   if (playing) {
-    oled.fillRect(61, 49, 2, 9, SSD1306_BLACK);
-    oled.fillRect(66, 49, 2, 9, SSD1306_BLACK);
-  } else oled.fillTriangle(62, 49, 62, 57, 68, 53, SSD1306_BLACK);
+    oled.fillRect(61, 49, 2, 9, SH110X_BLACK);
+    oled.fillRect(66, 49, 2, 9, SH110X_BLACK);
+  } else oled.fillTriangle(62, 49, 62, 57, 68, 53, SH110X_BLACK);
   // Pending click dots give feedback during the 300 ms multi-click window.
-  for (uint8_t i = 0; i < button.clicks; ++i) oled.fillCircle(45 + i * 4, 53, 1, SSD1306_WHITE);
-  if (mode != MODE_BT && songFile && songFile.size()) {
+  for (uint8_t i = 0; i < button.clicks; ++i) oled.fillCircle(45 + i * 4, 53, 1, SH110X_WHITE);
+  if (mode == MODE_SD && songFile && songFile.size()) {
     const int progress = (uint64_t(songFile.position()) * 128) / songFile.size();
-    oled.drawFastHLine(0, 63, progress, SSD1306_WHITE);
+    oled.drawFastHLine(0, 63, progress, SH110X_WHITE);
   }
 }
 
-// Partial SSD1306 updates keep title scrolling/volume feedback off the full-frame
 // 1024-byte transfer path. Each range is independently addressed for safe retry.
 void flushOLED() {
-  static uint8_t sent[1024];
-  static bool sentOnce = false;
-  uint8_t *buffer = oled.getBuffer();
-  for (int page = 0; page < 8; ++page) {
-    int first = 0, last = 127;
-    if (sentOnce) {
-      while (first < 128 && sent[page * 128 + first] == buffer[page * 128 + first]) ++first;
-      if (first == 128) continue;
-      while (last > first && sent[page * 128 + last] == buffer[page * 128 + last]) --last;
-    }
-    Wire.beginTransmission(oledAddress);
-    const uint8_t commands[] = {0x00, SSD1306_COLUMNADDR, uint8_t(first), uint8_t(last),
-                              SSD1306_PAGEADDR, uint8_t(page), uint8_t(page)};
-    Wire.write(commands, sizeof(commands));
-    if (Wire.endTransmission() != 0) { sentOnce = false; return; }
-    for (int column = first; column <= last; column += 31) {
-      const int bytes = min(31, last - column + 1);
-      Wire.beginTransmission(oledAddress);
-      Wire.write(uint8_t(0x40));
-      Wire.write(buffer + page * 128 + column, bytes);
-      if (Wire.endTransmission() != 0) { sentOnce = false; return; }
-    }
-    memcpy(sent + page * 128 + first, buffer + page * 128 + first, last - first + 1);
-  }
-  sentOnce = true;
+  oled.display();
 }
 
 void drawScreen() {
@@ -676,8 +570,8 @@ void drawScreen() {
   else drawList(screen == TRACK_LIST);
   if (screen == PLAYER) drawVolumePopup();
   if (notice.length() && activeUntil(noticeUntil)) {
-    oled.fillRoundRect(1, 46, 126, 17, 4, SSD1306_WHITE);
-    textAt(4, 51, notice.substring(0, 20), 1, SSD1306_BLACK);
+    oled.fillRoundRect(1, 46, 126, 17, 4, SH110X_WHITE);
+    textAt(4, 51, notice.substring(0, 20), 1, SH110X_BLACK);
   }
   if (transitioning) {
     const uint32_t elapsed = millis() - transitionStarted;
@@ -747,7 +641,7 @@ void setupOLED() {
     return;
   }
   oledAddress = address;
-  oledOK = oled.begin(SSD1306_SWITCHCAPVCC, address, true, false);
+  oledOK = oled.begin(address, true);
   oled.setTextWrap(false);
   Wire.setClock(400000);
   Serial.printf("OLED 0x%02X: %s\n", address, oledOK ? "OK" : "FAILED");
@@ -853,25 +747,12 @@ void applyVolume() {
 
 // Reboot releases the previous Bluetooth/MP3 pipeline and its RAM completely.
 void switchMode(uint8_t target) {
-  if (target == mode) { 
-    setScreen(PLAYER);
-    return; 
-  }
-
-  if (target > MODE_SD_BT) return;
-
-  if (!settingsOK) { 
-    showNotice("Settings unavailable"); 
-    return; 
-  }
+  if (target == mode) { setScreen(PLAYER); return; }
+  if (!settingsOK) { showNotice("Settings unavailable"); return; }
   settings.putUChar("mode", target);
   settings.putUChar("volume", volumePercent);
-
-  if (mode != MODE_BT && currentTrack >= 0) {
-    settings.putString("song", tracks[currentTrack]);
-  }
-  showNotice(target == MODE_SD ? "Restart -> SD" :
-             target == MODE_BT ? "Restart -> Phone BT" : "Restart -> SD + JBL");
+  if (mode == MODE_SD && currentTrack >= 0) settings.putString("song", tracks[currentTrack]);
+  showNotice(target == MODE_SD ? "Restart -> SD" : "Restart -> Bluetooth");
   drawScreen();
   delay(250);
   ESP.restart();
@@ -879,47 +760,29 @@ void switchMode(uint8_t target) {
 
 void togglePlayback() {
   if (mode == MODE_BT && audioOK) {
-    if (!bluetooth.is_connected()) {
-      showNotice("Connect phone first");
-    }
-    else if (bluetooth.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED) {
-      bluetooth.pause();
-    }
-    else {
-      bluetooth.play();
-    }
-
-  } 
-  else if (songFile && currentTrack >= 0) {
+    if (!bluetooth.is_connected()) showNotice("Connect phone first");
+    else if (bluetooth.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED) bluetooth.pause();
+    else bluetooth.play();
+  } else if (songFile && currentTrack >= 0) {
     paused = !paused;
-  } 
-  else if (mode != MODE_BT && trackCount) {
+  } else if (mode == MODE_SD && trackCount) {
     startTrack(selectedTrack);
   }
-
   displayDirty = true;
 }
 
 void changeTrack(int movement) {
-
   if (!movement || !audioOK) return;
-
   transportAction = movement > 0 ? 1 : -1;
   transportUntil = millis() + 350;
-
-  if (mode != MODE_BT) {
-    if (!trackCount) { 
-      showNotice("No songs on SD"); 
-      return; 
-    }
+  if (mode == MODE_SD) {
+    if (!trackCount) { showNotice("No songs on SD"); return; }
     startTrack(((currentTrack + movement) % trackCount + trackCount) % trackCount);
-  } 
-  else if (bluetooth.is_connected()) {
+  } else if (bluetooth.is_connected()) {
     if (movement > 0) bluetooth.next();
     else bluetooth.previous();
 
-  } 
-  else {
+  } else {
     showNotice("Connect phone first");
   }
   displayDirty = true;
@@ -927,37 +790,20 @@ void changeTrack(int movement) {
 
 void shortPress() {
   if (screen == MENU) {
-    if (mode != MODE_BT && menuIndex == 0) {
+    if (mode == MODE_SD && menuIndex == 0) {
       selectedTrack = currentTrack >= 0 ? currentTrack : 0;
       setScreen(TRACK_LIST);
-    } 
-    else {
-      const int offset = (mode == MODE_BT) ? 0 : 1;
-      const int action = menuIndex - offset;
-      if (action == 0) {
-        changeTrack(-1);
+    } else {
+      const int action = menuIndex - (mode == MODE_SD ? 1 : 0);
+      if (action == 0 || action == 1) {
+        changeTrack(action == 0 ? -1 : 1);
         setScreen(PLAYER);
-      }
-      else if (action == 1) {
-        changeTrack(1);
-        setScreen(PLAYER);
-      } 
-      else if (action == 2) {
-        switchMode(mode == MODE_SD ? MODE_BT : MODE_SD);
-      }
-      else if (action == 3) {
-        if (mode == MODE_SD_BT) switchMode(MODE_BT);
-        else switchMode(MODE_SD_BT);
-      }
-      else {
-        setScreen(PLAYER);
-      }
+      } else if (action == 2) switchMode(mode == MODE_SD ? MODE_BT : MODE_SD);
+      else setScreen(PLAYER);
     }
-  } 
-  else if (screen == TRACK_LIST) {
+  } else if (screen == TRACK_LIST) {
     if (startTrack(selectedTrack)) setScreen(PLAYER);
-  } 
-  else {
+  } else {
     togglePlayback();
   }
   volumeHighlightUntil = 0;
@@ -1041,15 +887,13 @@ void handleSerial() {
     const char key = Serial.read();
     if (key == 'b') switchMode(MODE_BT);
     else if (key == 's') switchMode(MODE_SD);
-    else if (key == 'e') switchMode(MODE_SD_BT);
     else if (key == 'p') togglePlayback();
     else if (key == 'n') changeTrack(1);
     else if (key == 'v') changeTrack(-1);
     else if (key == 't') printBatteryStatus();
     else if (key == 'l') {
-      const char *modeName = mode == MODE_SD ? "SD" : mode == MODE_BT ? "Phone Bluetooth" : "SD + JBL Bluetooth";
       Serial.printf("Mode: %s | volume: %d%% | SD tracks: %d\n",
-                    modeName, volumePercent, trackCount);
+                    mode == MODE_SD ? "SD" : "Bluetooth", volumePercent, trackCount);
       for (int i = 0; i < trackCount; ++i) Serial.println(tracks[i]);
     }
   }
@@ -1059,20 +903,11 @@ void setup() {
   Serial.begin(115200);
   delay(400);
   Serial.println("\nESP32 SD / Bluetooth player");
-  Serial.println("Serial: s=SD, b=Bluetooth, e=SD + JBL earbuds, p=play/pause, n=next, v=previous, l=list, t=battery");
+  Serial.println("Serial: s=SD, b=Bluetooth, p=play/pause, n=next, v=previous, l=list, t=battery");
   Serial.println("Encoder: turn=volume, 1/2/3 clicks=play-pause/next/previous, hold=menu");
   settingsOK = settings.begin("music-player", false);
   if (settingsOK) {
-    const uint8_t savedMode = settings.getUChar("mode", MODE_SD);
-
-    if (savedMode <= MODE_SD_BT) {
-      mode = static_cast<PlayerMode>(savedMode);
-    }
-
-    else {
-      mode = MODE_SD;
-    }
-
+    mode = settings.getUChar("mode", MODE_SD) == MODE_BT ? MODE_BT : MODE_SD;
     volumePercent = constrain(int(settings.getUChar("volume", 35)), 0, 100);
   }
   pinMode(ENC_CLK, INPUT_PULLUP);
@@ -1110,44 +945,13 @@ void setup() {
     Serial.print("Bluetooth name: ");
     Serial.println(BT_NAME);
   } else {
-    
-    sdOutput.clear();
-    sdOutput.add(audioOutput);
-
-    if (mode == MODE_SD_BT) {
-
-      auto btConfig = bluetoothSource.defaultConfig(TX_MODE);
-
-      btConfig.name = JBL_TARGET_NAME;
-
-      btConfig.wait_for_connection = false;
-
-      btConfig.auto_reconnect = true;
-      btConfig.tx_write_timeout_ms = 20;
-
-      if (bluetoothSource.begin(btConfig)) {
-        earbudsSourceStarted = true;
-        sdOutput.add(bluetoothSource);
-        Serial.println("Bluetooth source started");
-        Serial.print("Target earbuds: ");
-        Serial.println(JBL_TARGET_NAME);
-      }
-      else {
-        Serial.println("Bluetooth source failed; wired output remains active");
-        showNotice("JBL Bluetooth failed");
-      }
-    }
-
-
     auto volumeConfig = sdVolume.defaultConfig();
     volumeConfig.sample_rate = 44100;
     volumeConfig.volume = volumePercent / 100.0f;
     sdVolume.begin(volumeConfig);
-
     mp3 = new audio_tools::MP3DecoderHelix();
     decoded = new EncodedAudioStream(&sdVolume, mp3);
-
-    // MP3 PCM is sent through VolumeStream to every active output.
+    // The codec wrapper forwards format changes through VolumeStream to I2S.
     scanSD();
     if (trackCount) {
       int resume = 0;
@@ -1165,7 +969,7 @@ void loop() {
   handleSerial();
   updateMetadata();
   updateBattery();
-  if (audioOK && mode != MODE_BT && songFile && !paused) {
+  if (audioOK && mode == MODE_SD && songFile && !paused) {
     copier.copy();
     if (!songFile.available()) {
       const int next = (currentTrack + 1) % trackCount;
@@ -1202,3 +1006,11 @@ void loop() {
     lastDraw = now;
   }
 }
+
+//connections - LOUT - LIN
+//              ROUT - RIN
+//              VCC - VIN
+//              GND - GND
+// also all this connects to the breakout board for the TRS 3.5mm female jack (Headphone jack and it should all work, now im gonna upload the code on my esp32 and see if the OLED display works)
+
+
