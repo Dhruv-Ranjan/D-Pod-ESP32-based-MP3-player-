@@ -1,4 +1,4 @@
-#D-Pod ESP32 Based MP3 Player
+# D-Pod ESP32 Based MP3 Player
 Built the breadboard version and tested the project. Built this to work with 3.5mm wired earphones.
 Used the ESP32 WROOM, OLED display 1.3 inch SH1106, TDA1308 amplifier board, TP4056, PCM5102A Line level output, 
 rotary encoder, 3.7V 500mAh LiPo battery.
